@@ -1,0 +1,12 @@
+{
+  // Fahrtenbuch – Cloudflare Worker (Konto Familyhub)
+  "name": "fahrtenbuch",
+  "main": "src/index.js",
+  "compatibility_date": "2025-06-01",
+  "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "fahrtenbuch-db" }
+  ]
+  // Secret SETUP_CODE (Code zum Anlegen neuer Personen) im Dashboard unter
+  // Einstellungen → Variablen und Geheimnisse setzen.
+}

@@ -1,0 +1,11 @@
+# Fahrtenbuch
+
+Web-App für Dienstfahrten mit dem Privat-PKW (Start, Ziele, km, CSV-Export, mehrere Personen).
+
+- `src/index.js` – Cloudflare Worker (API + Login)
+- `src/page.html` – Oberfläche
+- `schema.sql` – Datenbank-Schema (D1)
+- `wrangler.jsonc` – Worker-Einstellungen, D1-Bindung `DB`
+
+Veröffentlicht wird über Cloudflare Workers Builds (Konto Familyhub) bei jedem Commit auf `main`.
+Nötiges Secret: `SETUP_CODE`.

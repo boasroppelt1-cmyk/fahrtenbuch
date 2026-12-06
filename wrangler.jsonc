@@ -5,7 +5,7 @@
   "compatibility_date": "2025-06-01",
   "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }],
   "d1_databases": [
-    { "binding": "DB", "database_name": "fahrtenbuch-db" }
+    { "binding": "DB", "database_name": "fahrtenbuch-db", "database_id": "7744cb53-aa5f-4a90-838a-40237adfc820" }
   ]
   // Secret SETUP_CODE (Code zum Anlegen neuer Personen) im Dashboard unter
   // Einstellungen → Variablen und Geheimnisse setzen.

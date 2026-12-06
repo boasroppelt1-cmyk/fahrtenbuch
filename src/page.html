@@ -106,6 +106,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
   .sum b{color:#000}
   main .gutter{max-width:none;padding:0}
 }
+.hint{font-size:13px;opacity:.75;margin:0 0 10px;line-height:1.4}
 </style>
 </head>
 <body>
@@ -335,9 +336,64 @@ function vStandorte(){
   V.innerHTML=`<section><h2>Ziele</h2><ul class="list" id="zl">${ziele(true).map(item).join("")||'<li class="empty">Noch keine Ziele.</li>'}</ul></section>
     <button class="btn" id="nz">Neues Ziel anlegen</button>
     <section><h2>Startorte</h2><ul class="list" id="sl">${starts(true).map(item).join("")||'<li class="empty">Noch kein Startort.</li>'}</ul></section>
-    <button class="btn sec" id="ns">Neuen Startort anlegen</button>`;
+    <button class="btn sec" id="ns">Neuen Startort anlegen</button>
+    <section><h2>Import / Export</h2><div class="row"><a class="btn sec" href="/api/standorte.csv" style="text-decoration:none">Standorte exportieren (CSV)</a><button class="btn sec" id="simp">Standorte importieren</button></div></section>`;
   V.querySelectorAll("li[data-id]").forEach(li=>li.onclick=()=>editStandort(S.standorte.find(s=>s.id==li.dataset.id)));
   $("#nz").onclick=()=>editStandort({typ:"ziel"});$("#ns").onclick=()=>editStandort({typ:"start"});
+  $("#simp").onclick=importStandorte;
+}
+// ---------- Standorte importieren ----------
+function csvParse(text){
+  text=text.replace(/^\uFEFF/,"");
+  const first=text.split(/\r?\n/)[0]||"";
+  const cnt=c=>first.split(c).length;
+  const d=cnt("\t")>cnt(";")&&cnt("\t")>cnt(",")?"\t":cnt(";")>=cnt(",")?";":",";
+  const rows=[];let row=[],f="",q=false;
+  for(let i=0;i<text.length;i++){const c=text[i];
+    if(q){if(c==='"'){if(text[i+1]==='"'){f+='"';i++}else q=false}else f+=c}
+    else if(c==='"')q=true;
+    else if(c===d){row.push(f);f=""}
+    else if(c==="\n"||c==="\r"){if(c==="\r"&&text[i+1]==="\n")i++;row.push(f);f="";if(row.some(x=>x.trim()))rows.push(row);row=[]}
+    else f+=c}
+  row.push(f);if(row.some(x=>x.trim()))rows.push(row);
+  return rows;
+}
+const ST_FELDER={typ:["typ","art"],name:["kurzname","name","button"],firma:["firma","bezeichnung"],strasse:["strasse","straße","str","adresse"],
+  plz:["plz","postleitzahl"],ort:["ort","stadt"],km:["km","kilometer","km hin + rück","km hin+rück"],zweck:["zweck","standard-zweck"],
+  startort:["startort","start"],farbe:["farbe","button-farbe"],reihenfolge:["reihenfolge","sortierung"],aktiv:["aktiv"],standard:["standard"],bemerkung:["bemerkung","notiz"]};
+function standortZeilen(text){
+  const rows=csvParse(text);if(rows.length<2)throw new Error("In der Datei stehen keine Standorte.");
+  const kopf=rows[0].map(h=>h.trim().toLowerCase());
+  const idx={};for(const[k,al]of Object.entries(ST_FELDER)){const i=kopf.findIndex(h=>al.includes(h));if(i>=0)idx[k]=i}
+  if(idx.name==null)throw new Error("Spalte „Kurzname“ fehlt. Am einfachsten zuerst exportieren und die Datei als Vorlage nehmen.");
+  return rows.slice(1).map(r=>{const o={};for(const[k,i]of Object.entries(idx))o[k]=(r[i]??"").trim();if(o.typ==null)o.typ="Ziel";return o}).filter(o=>o.name);
+}
+function importStandorte(){
+  dialog(`<h3>Standorte importieren</h3>
+    <p class="hint">CSV-Datei wie beim Export (Excel: „CSV UTF-8“ speichern). Pflicht ist „Kurzname“, bei Zielen außerdem „km“ und „Zweck“. Gleichnamige Standorte werden erkannt.</p>
+    <label>Datei<input type="file" id="if" accept=".csv,.txt,text/csv"></label>
+    <label class="check"><input type="checkbox" id="iu" checked> Vorhandene gleichnamige Standorte überschreiben</label>
+    <div class="msg" id="im"></div>
+    <div class="row"><button class="btn" id="igo" disabled>Importieren</button><button type="button" class="btn sec" onclick="this.closest('dialog').close()">Abbrechen</button></div>`);
+  let zeilen=[];
+  $("#if").onchange=async()=>{zeilen=[];$("#igo").disabled=true;$("#im").textContent="";
+    const f=$("#if").files[0];if(!f)return;
+    try{const buf=await f.arrayBuffer();let t=new TextDecoder("utf-8").decode(buf);
+      if(t.includes("\uFFFD"))t=new TextDecoder("windows-1252").decode(buf);
+      zeilen=standortZeilen(t);
+      const da=new Set(S.standorte.map(s=>s.typ+"|"+s.name.trim().toLowerCase()));
+      const typ=z=>String(z.typ).toLowerCase().startsWith("s")?"start":"ziel";
+      const alt=zeilen.filter(z=>da.has(typ(z)+"|"+z.name.toLowerCase())).length;
+      $("#im").style.color="inherit";$("#im").textContent=`${zeilen.length} Standort${zeilen.length===1?"":"e"} gefunden: ${zeilen.length-alt} neu, ${alt} schon vorhanden.`;
+      $("#igo").disabled=!zeilen.length}
+    catch(x){$("#im").style.color="";$("#im").textContent=x.message}};
+  $("#igo").onclick=async e=>{e.preventDefault();$("#igo").disabled=true;
+    try{const r=await call("POST","/api/standorte/import",{rows:zeilen,ueberschreiben:$("#iu").checked});
+      S.standorte=await call("GET","/api/standorte");vStandorte();
+      const txt=`${r.neu} neu, ${r.aktualisiert} aktualisiert${r.uebersprungen?`, ${r.uebersprungen} übersprungen`:""}.`;
+      if(r.fehler.length){$("#im").innerHTML=esc(txt)+"<br>"+r.fehler.map(esc).join("<br>");$("#igo").textContent="Fertig";$("#igo").disabled=false;$("#igo").onclick=ev=>{ev.preventDefault();$("#dlg").close()}}
+      else{$("#dlg").close();toast("Import: "+txt,null)}}
+    catch(x){$("#im").textContent=x.message;$("#igo").disabled=false}};
 }
 function editStandort(s){
   const neu=!s.id,z=s.typ==="ziel";

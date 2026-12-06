@@ -136,6 +136,75 @@ async function csvResponse(env, jahr, uid) {
   });
 }
 __name(csvResponse, "csvResponse");
+var ST_COLS = ["Typ", "Kurzname", "Firma", "Strasse", "PLZ", "Ort", "km", "Zweck", "Startort", "Farbe", "Reihenfolge", "Aktiv", "Standard", "Bemerkung"];
+async function standorteCsv(env, uid) {
+  const { results } = await env.DB.prepare("SELECT * FROM standorte WHERE user_id = ? ORDER BY typ DESC, reihenfolge, name").bind(uid).all();
+  const byId = Object.fromEntries(results.map((s) => [s.id, s.name]));
+  const lines = [ST_COLS.join(";"), ...results.map((s) => [
+    s.typ === "start" ? "Start" : "Ziel", s.name, s.firma, s.strasse, s.plz, s.ort, s.typ === "ziel" ? deNum(s.km) : "", s.zweck,
+    s.start_id ? byId[s.start_id] || "" : "", s.farbe, s.reihenfolge, s.aktiv ? "ja" : "nein", s.standard ? "ja" : "nein", s.bemerkung
+  ].map(csvEscape).join(";"))];
+  return new Response("\uFEFF" + lines.join("\r\n") + "\r\n", {
+    headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="standorte.csv"`, "cache-control": "no-store" }
+  });
+}
+__name(standorteCsv, "standorteCsv");
+var jaNein = /* @__PURE__ */ __name((v, d) => {
+  const t = String(v ?? "").trim().toLowerCase();
+  if (!t) return d;
+  return ["ja", "j", "x", "1", "true", "wahr", "yes"].includes(t);
+}, "jaNein");
+async function standorteImport(env, uid, rows, ueberschreiben) {
+  if (!Array.isArray(rows) || !rows.length) return { error: "Die Datei enth\xE4lt keine Standorte." };
+  if (rows.length > 500) return { error: "Zu viele Zeilen (max. 500)." };
+  const { results } = await env.DB.prepare("SELECT * FROM standorte WHERE user_id = ?").bind(uid).all();
+  const key = (typ, name) => typ + "|" + String(name).trim().toLowerCase();
+  const vorhanden = new Map(results.map((s) => [key(s.typ, s.name), s]));
+  const r = { neu: 0, aktualisiert: 0, uebersprungen: 0, fehler: [] };
+  const sorted = rows.map((x, i) => ({ x, zeile: i + 2 })).sort((a, b) => (String(a.x.typ).toLowerCase().startsWith("s") ? 0 : 1) - (String(b.x.typ).toLowerCase().startsWith("s") ? 0 : 1));
+  let standardGesetzt = false;
+  for (const { x, zeile } of sorted) {
+    const typ = String(x.typ ?? "").trim().toLowerCase().startsWith("s") ? "start" : "ziel";
+    const alt0 = vorhanden.get(key(typ, x.name ?? ""));
+    if (alt0) {
+      const byId = (id) => [...vorhanden.values()].find((v) => v.id === id);
+      const felder = { firma: alt0.firma, strasse: alt0.strasse, plz: alt0.plz, ort: alt0.ort, km: alt0.km, zweck: alt0.zweck, farbe: alt0.farbe,
+        reihenfolge: alt0.reihenfolge, aktiv: alt0.aktiv ? "ja" : "nein", standard: alt0.standard ? "ja" : "nein", bemerkung: alt0.bemerkung,
+        startort: alt0.start_id ? byId(alt0.start_id)?.name || "" : "" };
+      for (const [k, v] of Object.entries(felder)) if (x[k] === void 0) x[k] = v;
+    }
+    const startName = String(x.startort ?? "").trim();
+    const startRef = startName ? vorhanden.get(key("start", startName)) : null;
+    const { s, error } = standortFromBody({
+      typ, name: x.name, firma: x.firma, strasse: x.strasse, plz: x.plz, ort: x.ort, km: x.km ?? 0, zweck: x.zweck,
+      start_id: startRef ? startRef.id : null, farbe: x.farbe, reihenfolge: x.reihenfolge === "" || x.reihenfolge == null ? 100 : x.reihenfolge,
+      aktiv: jaNein(x.aktiv, true), standard: typ === "start" && jaNein(x.standard, false), bemerkung: x.bemerkung
+    });
+    if (error) { r.fehler.push(`Zeile ${zeile}: ${error}`); continue; }
+    if (startName && !startRef) r.fehler.push(`Zeile ${zeile}: Startort \u201E${startName}\u201C nicht gefunden, Standard-Startort wird verwendet.`);
+    if (s.standard) {
+      if (standardGesetzt) s.standard = 0;
+      else { await env.DB.prepare("UPDATE standorte SET standard = 0 WHERE typ = 'start' AND user_id = ?").bind(uid).run(); standardGesetzt = true; }
+    }
+    const alt = vorhanden.get(key(s.typ, s.name));
+    if (alt) {
+      if (!ueberschreiben) { r.uebersprungen++; continue; }
+      await env.DB.prepare(
+        "UPDATE standorte SET name=?,firma=?,strasse=?,plz=?,ort=?,km=?,zweck=?,start_id=?,farbe=?,reihenfolge=?,aktiv=?,standard=?,bemerkung=? WHERE id=? AND user_id=?"
+      ).bind(s.name, s.firma, s.strasse, s.plz, s.ort, s.km, s.zweck, s.start_id, s.farbe, s.reihenfolge, s.aktiv, s.standard, s.bemerkung, alt.id, uid).run();
+      vorhanden.set(key(s.typ, s.name), { ...alt, ...s });
+      r.aktualisiert++;
+    } else {
+      const ins = await env.DB.prepare(
+        "INSERT INTO standorte (typ,name,firma,strasse,plz,ort,km,zweck,start_id,farbe,reihenfolge,aktiv,standard,bemerkung,user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+      ).bind(s.typ, s.name, s.firma, s.strasse, s.plz, s.ort, s.km, s.zweck, s.start_id, s.farbe, s.reihenfolge, s.aktiv, s.standard, s.bemerkung, uid).run();
+      vorhanden.set(key(s.typ, s.name), { ...s, id: ins.meta.last_row_id });
+      r.neu++;
+    }
+  }
+  return r;
+}
+__name(standorteImport, "standorteImport");
 var kmDe = /* @__PURE__ */ __name((n) => (Math.round(n * 10) / 10).toLocaleString("de-DE") + " km", "kmDe");
 async function druckSeite(env, jahr, uid) {
   const arr = await fahrtenJahr(env, jahr, uid);
@@ -221,6 +290,12 @@ async function api(req, env, url) {
     await env.DB.prepare("UPDATE users SET pw_hash = ?, salt = ?, iterations = ? WHERE id = ?").bind(await hashPassword(body.neu, salt, PBKDF2_ITER), salt, PBKDF2_ITER, user.id).run();
     await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(user.id).run();
     return json({ ok: true }, 200, { "set-cookie": await createSession(env, user.id) });
+  }
+  if (path === "/api/standorte.csv" && method === "GET") return standorteCsv(env, user.id);
+  if (path === "/api/standorte/import" && method === "POST") {
+    const r = await standorteImport(env, user.id, body.rows, body.ueberschreiben !== false);
+    if (r.error) return err(r.error);
+    return json(r);
   }
   if (path === "/api/standorte" && method === "GET") {
     const { results } = await env.DB.prepare("SELECT * FROM standorte WHERE user_id = ? ORDER BY typ, aktiv DESC, reihenfolge, name").bind(user.id).all();

@@ -106,7 +106,9 @@ async function defaultStart(env, uid) {
 }
 __name(defaultStart, "defaultStart");
 function csvEscape(v) {
-  const s = String(v ?? "");
+  let s = String(v ?? "");
+  // Formel-Injection in Excel verhindern (Werte, die mit = + - @ beginnen)
+  if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
   return /[;"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 __name(csvEscape, "csvEscape");
@@ -116,7 +118,7 @@ var LINK_MIN = 30;
 var MONATE = ["Januar", "Februar", "M\xE4rz", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
 var hEsc = /* @__PURE__ */ __name((s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]), "hEsc");
 async function hmac(env, msg) {
-  const key = await crypto.subtle.importKey("raw", enc.encode("fb-link:" + (env.SETUP_CODE || "")), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const key = await crypto.subtle.importKey("raw", enc.encode("fb-link:" + (env.LINK_SECRET || env.SETUP_CODE || "")), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return hex(await crypto.subtle.sign("HMAC", key, enc.encode(msg)));
 }
 __name(hmac, "hmac");
@@ -129,7 +131,7 @@ __name(signLink, "signLink");
 async function linkOk(env, url, art) {
   const jahr = url.searchParams.get("jahr") || "", exp = Number(url.searchParams.get("exp")), sig = url.searchParams.get("sig") || "";
   const uid = Number(url.searchParams.get("u"));
-  if (!env.SETUP_CODE || !/^\d{4}$/.test(jahr) || !(exp > Date.now()) || !(uid > 0)) return 0;
+  if (!(env.LINK_SECRET || env.SETUP_CODE) || !/^\d{4}$/.test(jahr) || !(exp > Date.now()) || !(uid > 0)) return 0;
   return safeEqual(sig, await hmac(env, art + "|" + jahr + "|" + exp + "|" + uid)) ? uid : 0;
 }
 __name(linkOk, "linkOk");
@@ -176,6 +178,8 @@ async function standorteImport(env, uid, rows, ueberschreiben) {
   const sorted = rows.map((x, i) => ({ x, zeile: i + 2 })).sort((a, b) => (String(a.x.typ).toLowerCase().startsWith("s") ? 0 : 1) - (String(b.x.typ).toLowerCase().startsWith("s") ? 0 : 1));
   let standardGesetzt = false;
   for (const { x, zeile } of sorted) {
+    // Schutz-Apostroph aus dem eigenen CSV-Export wieder entfernen
+    for (const k of Object.keys(x)) if (typeof x[k] === "string" && /^'[=+\-@]/.test(x[k])) x[k] = x[k].slice(1);
     const typ = String(x.typ ?? "").trim().toLowerCase().startsWith("s") ? "start" : "ziel";
     const alt0 = vorhanden.get(key(typ, x.name ?? ""));
     if (alt0) {
@@ -243,6 +247,17 @@ tr.sum td{font-weight:600;background:#fafafa}tr.total td{font-weight:700;border-
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...SEC_HEADERS } });
 }
 __name(druckSeite, "druckSeite");
+async function istGesperrt(env, key) {
+  const att = await env.DB.prepare("SELECT * FROM login_attempts WHERE ip = ?").bind(key).first();
+  return att && att.locked_until > Date.now() ? att : null;
+}
+__name(istGesperrt, "istGesperrt");
+async function fehlversuch(env, key) {
+  const att = await env.DB.prepare("SELECT * FROM login_attempts WHERE ip = ?").bind(key).first();
+  const fails = (att && att.locked_until <= Date.now() && att.fails >= MAX_FAILS ? 0 : att?.fails || 0) + 1;
+  await env.DB.prepare("INSERT INTO login_attempts (ip, fails, locked_until) VALUES (?, ?, ?) ON CONFLICT(ip) DO UPDATE SET fails = excluded.fails, locked_until = excluded.locked_until").bind(key, fails, fails >= MAX_FAILS ? Date.now() + LOCK_MIN * 6e4 : 0).run();
+}
+__name(fehlversuch, "fehlversuch");
 async function api(req, env, url) {
   const path = url.pathname;
   const method = req.method;
@@ -260,7 +275,12 @@ async function api(req, env, url) {
     return json({ setup: n === 0, user: user2 ? user2.username : null });
   }
   if (path === "/api/setup" && method === "POST") {
-    if (!env.SETUP_CODE || !safeEqual(str(body.code, 100), env.SETUP_CODE)) return err("Einrichtungscode falsch.", 403);
+    if (await istGesperrt(env, "setup:" + ip)) return err(`Zu viele Fehlversuche. Bitte in ${LOCK_MIN} Minuten erneut versuchen.`, 429);
+    if (!env.SETUP_CODE || !safeEqual(str(body.code, 100), env.SETUP_CODE)) {
+      await fehlversuch(env, "setup:" + ip);
+      return err("Einrichtungscode falsch.", 403);
+    }
+    await env.DB.prepare("DELETE FROM login_attempts WHERE ip = ?").bind("setup:" + ip).run();
     const username = str(body.username, 60), password = typeof body.password === "string" ? body.password : "";
     if (username.length < 3) return err("Anmeldename: mindestens 3 Zeichen.");
     if (password.length < 10) return err("Passwort: mindestens 10 Zeichen.");
@@ -270,16 +290,19 @@ async function api(req, env, url) {
     return json({ ok: true }, 200, { "set-cookie": await createSession(env, r.meta.last_row_id) });
   }
   if (path === "/api/login" && method === "POST") {
-    const att = await env.DB.prepare("SELECT * FROM login_attempts WHERE ip = ?").bind(ip).first();
-    if (att && att.locked_until > Date.now()) return err(`Zu viele Fehlversuche. Bitte in ${LOCK_MIN} Minuten erneut versuchen.`, 429);
-    const u = await env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(str(body.username, 60)).first();
-    const ok = u && safeEqual(await hashPassword(String(body.password || ""), u.salt, u.iterations), u.pw_hash);
+    const name = str(body.username, 60);
+    const userKey = "user:" + name.toLowerCase();
+    if (await istGesperrt(env, ip) || await istGesperrt(env, userKey)) return err(`Zu viele Fehlversuche. Bitte in ${LOCK_MIN} Minuten erneut versuchen.`, 429);
+    const u = await env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(name).first();
+    // Auch bei unbekanntem Namen einen Hash rechnen, damit die Antwortzeit nichts verrät
+    const hash = await hashPassword(String(body.password || ""), u ? u.salt : "AAAAAAAAAAAAAAAAAAAAAA==", u ? u.iterations : PBKDF2_ITER);
+    const ok = u && safeEqual(hash, u.pw_hash);
     if (!ok) {
-      const fails = (att && att.locked_until <= Date.now() && att.fails >= MAX_FAILS ? 0 : att?.fails || 0) + 1;
-      await env.DB.prepare("INSERT INTO login_attempts (ip, fails, locked_until) VALUES (?, ?, ?) ON CONFLICT(ip) DO UPDATE SET fails = excluded.fails, locked_until = excluded.locked_until").bind(ip, fails, fails >= MAX_FAILS ? Date.now() + LOCK_MIN * 6e4 : 0).run();
+      await fehlversuch(env, ip);
+      await fehlversuch(env, userKey);
       return err("Anmeldename oder Passwort falsch.", 401);
     }
-    await env.DB.prepare("DELETE FROM login_attempts WHERE ip = ?").bind(ip).run();
+    await env.DB.prepare("DELETE FROM login_attempts WHERE ip = ? OR ip = ?").bind(ip, userKey).run();
     return json({ ok: true }, 200, { "set-cookie": await createSession(env, u.id) });
   }
   if (path === "/api/logout" && method === "POST") {
@@ -388,6 +411,7 @@ async function api(req, env, url) {
 }
 __name(api, "api");
 var SEC_HEADERS = {
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
   "x-frame-options": "DENY",
   "x-content-type-options": "nosniff",
   "referrer-policy": "same-origin",

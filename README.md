@@ -7,5 +7,5 @@ Web-App für Dienstfahrten mit dem Privat-PKW (Start, Ziele, km, CSV-Export, meh
 - `schema.sql` – Datenbank-Schema (D1)
 - `wrangler.jsonc` – Worker-Einstellungen, D1-Bindung `DB`
 
-Veröffentlicht wird über Cloudflare Workers Builds (Konto Familyhub) bei jedem Commit auf `main`.
+Veröffentlicht wird über Cloudflare Workers Builds (Konto boasroppelt1) bei jedem Commit auf `neues-konto`. Datenbank und Tabellen werden automatisch angelegt.
 Nötiges Secret: `SETUP_CODE`.

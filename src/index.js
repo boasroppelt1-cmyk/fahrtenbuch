@@ -3,6 +3,7 @@ var __name = (target, value) => __defProp(target, "name", { value, configurable:
 
 // src/index.js
 import PAGE from "./page.html";
+import SCHEMA from "../schema.sql";
 
 /* App-Icons als PNG (iOS zeigt SVG-Icons auf dem Home-Bildschirm nicht an) */
 const ICON_PNG = {
@@ -393,10 +394,23 @@ var SEC_HEADERS = {
   "referrer-policy": "same-origin",
   "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; frame-ancestors 'none'"
 };
+// Legt die Tabellen beim ersten Zugriff selbst an (neues Konto = leere Datenbank)
+var schemaReady = null;
+function ensureSchema(env) {
+  if (!schemaReady) {
+    const stmts = SCHEMA.replace(/^\s*--.*$/gm, "").split(";").map((t) => t.trim()).filter(Boolean);
+    schemaReady = env.DB.batch(stmts.map((t) => env.DB.prepare(t))).catch((e) => {
+      schemaReady = null;
+      throw e;
+    });
+  }
+  return schemaReady;
+}
 var index_default = {
   async fetch(req, env) {
     const url = new URL(req.url);
     try {
+      if (url.pathname.startsWith("/api/") || url.pathname === "/druck") await ensureSchema(env);
       if (url.pathname.startsWith("/api/")) {
         const res = await api(req, env, url);
         for (const [k, v] of Object.entries(SEC_HEADERS)) res.headers.set(k, v);
